@@ -1,0 +1,24 @@
+[Unit]
+Description=Strata V100 Parallels (multi-replica CUDA sm_70 server + shared parent RAM parking)
+After=network.target nvidia-persistenced.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+User=strata
+Group=strata
+WorkingDirectory=/opt/strata-v100-parallels/terminal
+KillSignal=SIGINT
+SendSIGKILL=yes
+TimeoutStopSec=25
+TimeoutStartSec=900
+MemoryMax=129G
+MemorySwapMax=0
+Restart=on-failure
+RestartSec=10
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+ExecStart=/usr/bin/python3 -m serve.server --engine strata --config /etc/strata/strata-replicas-parent.json --host 127.0.0.1 --port 8079
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Strata ESP injection proxy (experimental_speed_projection=true on dedicated route)
+After=network-online.target strata.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=strata
+Group=strata
+WorkingDirectory=/opt/strata-v100-parallels/deploy
+ExecStart=/usr/bin/python3 /opt/strata-v100-parallels/deploy/esp_inject.py --listen 127.0.0.1:8081 --upstream 127.0.0.1:8079
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

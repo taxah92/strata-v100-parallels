@@ -1,0 +1,30 @@
+# Build outputs & binaries
+build*/
+bin/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# Runtime logs & local configs (keep deploy/*.example.json and terminal/data/*.json)
+*.log
+*.log.*
+strata-*.json
+!deploy/*.example.json
+*.bak*
+*.tmp
+
+# Editor & OS
+.vscode/
+.idea/
+.DS_Store
+*~

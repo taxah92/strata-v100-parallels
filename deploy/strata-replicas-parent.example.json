@@ -1,0 +1,131 @@
+{
+  "draft_vocab": "cyrillic",
+  "exe": "/opt/strata-v100-parallels/bin/strata",
+  "args": [
+    "--vision",
+    "--ple-io", "direct",
+    "--pack", "/data/strata/packs/ud_iq3xxs",
+    "--native", "/data/strata/models/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+    "--ple-gguf", "/data/strata/models/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00004-of-00004.gguf",
+    "--expert-profile", "/data/strata/data/expert-profile.learned.bin",
+    "--expert-profile-save", "/data/strata/data/expert-profile.learned.bin",
+    "--expert-profile-save-every", "10",
+    "--expert-cache", "auto",
+    "--prefill", "auto:32768",
+    "--spec", "4",
+    "--spec-min-p", "0.5",
+    "--mtp", "/data/strata/mtp/rt",
+    "--max-context", "1048576",
+    "--rope-scaling", "yarn",
+    "--rope-scale", "4",
+    "--kv", "k8v4",
+    "--kv-resident", "32768",
+    "--prompt-cache", "16",
+    "--prompt-cache-every", "8192",
+    "--suffix-draft", "3",
+    "--control-vector-scaled", "/data/strata/data/experimental-speed-projection/Qwen3.8-Flash-Next-experimental-speed-projection.gguf:1.0",
+    "--control-vector-layer-range", "4", "44",
+    "--cvec-mode", "project",
+    "--cvec-dir", "per-layer",
+    "--conversation-cache-mib", "20480",
+    "--conversation-cache-slots", "10",
+    "--conversation-cache-min-free-mib", "2048",
+    "--mtp-q4", "all"
+  ],
+  "vision": {
+    "exe": "/opt/strata-v100-parallels/bin/strata-vision",
+    "mmproj": "/data/strata/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf",
+    "model": "/data/strata/models/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+    "max_tokens": 1024,
+    "threads": 16,
+    "gpu": true,
+    "cuda_device": 0,
+    "elastic": true,
+    "elastic_mib": 2048,
+    "elastic_idle_s": 120
+  },
+  "cwd": "/opt/strata-v100-parallels",
+  "tokenizer": "/data/strata/models/UD-IQ3_XXS/Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf",
+  "model_name": "qwen3.8-flash-next-iq3_xxs",
+  "log": "/var/log/strata/strata-replicas-parent.log",
+  "lib_dirs": [
+    "/opt/strata-v100-parallels/bin"
+  ],
+  "host": "127.0.0.1",
+  "port": 8079,
+  "allowed_hosts": [
+    "localhost",
+    "127.0.0.1"
+  ],
+  "api_key": "CHANGE_ME_TO_A_STRONG_API_KEY",
+  "sampling": {
+    "experimental_speed_projection": false
+  },
+  "env": {
+    "STRATA_SM70_TABLE": "1",
+    "STRATA_SELECT_SIMT": "1",
+    "STRATA_ROUTE_TAIL_SKIP": "7",
+    "STRATA_ADAPT_OVERLAP": "1",
+    "STRATA_SIDE_MIXER": "2",
+    "STRATA_GR_UP75": "1",
+    "STRATA_B6_MMVQ_ROWS": "1",
+    "STRATA_GU_SWIGLU": "1",
+    "STRATA_QSA_ROWS": "1",
+    "STRATA_ATTN_DAILY": "1",
+    "STRATA_GR_NORM_FAST": "1",
+    "STRATA_ARGMAX_ROWS_SM70": "1",
+    "STRATA_QIL": "1",
+    "STRATA_EXPDEC": "1",
+    "STRATA_GR_DOWN_TG": "1",
+    "STRATA_DEQUANT_WIDE": "1",
+    "STRATA_KV_PREFETCH": "1",
+    "STRATA_SCORES_THREAD": "1",
+    "STRATA_ROUTE_PRIOR": "0",
+    "STRATA_PLE_COMPACT": "1",
+    "STRATA_PLE_COPY_STREAM": "1",
+    "STRATA_DEQUANT_SIDE": "1",
+    "STRATA_HC_Q8": "1",
+    "STRATA_SPEC_COST": "1",
+    "STRATA_GDN_SPLIT": "0",
+    "STRATA_WATCHDOG_S": "60"
+  },
+  "drafting": "mtp",
+  "reasoning_close_retry": true,
+  "vram_elastic": true,
+  "gpu": [0, 1],
+  "aliases": [
+    "qwen3.8-flash-next-v100",
+    "qwen3.8-flash-next-v100-esp"
+  ],
+  "replicas": [
+    {
+      "gpus": [0],
+      "args": [
+        "--vram-reserve-mib", "512",
+        "--pcie-frac", "0"
+      ],
+      "priority": 10
+    },
+    {
+      "gpus": [1],
+      "args": [
+        "--vram-reserve-mib", "400",
+        "--pcie-mode", "dma"
+      ],
+      "priority": 0
+    }
+  ],
+  "replica_shared_arena": true,
+  "replica_pull": true,
+  "replica_dynamic_pool": true,
+  "replica_starve_s": 60,
+  "replica_prefer_idle_s": 45,
+  "replica_parent_parking": {
+    "enabled": true,
+    "ram_gib": 40,
+    "max_entries": 20,
+    "min_tokens": 8192,
+    "min_gain": 4096,
+    "ipc_timeout_ms": 2000
+  }
+}

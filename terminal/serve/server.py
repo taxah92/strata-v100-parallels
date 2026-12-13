@@ -308,6 +308,9 @@ from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file 
     warn_tight_ram,
     with_component_engine,
     with_current_reader,
+    strip_vision_flags,
+    text_only_after_reader_failure,
+    vision_policy,
     with_history_tools,
 )
 from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, file split)
@@ -6592,6 +6595,15 @@ class Service:
                 return self.tok.encode(text, parse_special=True, plain=plain)
             return self.tok.encode(text, parse_special=True)
 
+        def safe_head_ids(msgs):
+            """head_ids, but a prefix the chat template will not render alone is no reason to refuse the request (#8183, #8370, #8420): Qwen's templates raise "No user query found in messages." for a
+            head that holds only the system message, and the app marks exactly that head on the first turn of an agent chat.  The request goes on without a pinned prefix, said in the log."""
+            try:
+                return head_ids(msgs)
+            except ValueError as e:                           # TemplateRequestError is one; so is any refusal of the template's raise_exception
+                print(f"[strata] strata_prefix {what} ignored: the chat template does not render that part of the conversation alone ({e})", flush=True)
+                return None
+
         if "tokens" in spec:
             n = spec["tokens"]
         elif "messages" in spec:
@@ -6600,7 +6612,9 @@ class Service:
                 print(f"[strata] strata_prefix.messages={k} ignored: the request has {len(messages)} message(s) and the "
                       "prefix must leave at least the last one", flush=True)
                 return {}
-            head = head_ids(messages[:k])
+            head = safe_head_ids(messages[:k])
+            if head is None:
+                return {}
             n = lcp(head, ids)
         else:
             i, chars = spec["message"], spec["chars"]
@@ -6609,7 +6623,9 @@ class Service:
                 print(f"[strata] strata_prefix ignored: message {i} has no text of {chars} characters", flush=True)
                 return {}
             cut = messages[:i] + [{**messages[i], "content": text[:chars] + self.PREFIX_END}]
-            head = head_ids(cut)
+            head = safe_head_ids(cut)
+            if head is None:
+                return {}
             n = lcp(head, ids)
         if n < 1 or n >= len(ids) - 1:
             print(f"[strata] strata_prefix {what} ignored: it leaves no usable prefix of the {len(ids)}-token prompt "
@@ -10736,7 +10752,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
-        cfg = apply_vision_defaults(with_component_engine(cfg))
+        cfg = vision_policy(apply_vision_defaults(with_component_engine(cfg)))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say)
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
@@ -10769,8 +10785,12 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 print('[strata] images: on a layer split the expert cache cannot make room for the image encoder (the '
                       'engine turns --vram-elastic off); keep its VRAM free with "--vram-reserve-mib" on the '
                       "encoder's GPU, or the first picture may not get it", flush=True)
-            vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
-                            env=vision_env(cfg, env), lazy=lazy)
+            try:
+                vision = Vision(vcfg, log=appendlog.open_append(cfg["log"]) if cfg.get("log") else None,
+                                env=vision_env(cfg, env), lazy=lazy)
+            except (RuntimeError, OSError) as e:             # #5266: a reader that does not start (GPU, then CPU) never stops the engine: text only, one plain line
+                cfg = text_only_after_reader_failure(cfg, e)
+                vision = None
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
         warn_budget_over_ram(engine_args(cfg, announce=False) if "args" in cfg else [])      # #1080

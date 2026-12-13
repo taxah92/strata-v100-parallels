@@ -1,6 +1,6 @@
 # strata-v100-parallels
 
-A lean, headless **Linux + NVIDIA CUDA** fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (upstream `v0.2.23` / commit `8db8753d5`, engine `0.1.70`), tailored for **NVIDIA Volta (`sm_70`, Tesla V100)** and **parallel multi-replica serving** of `Qwen3.8-Flash-Next` (1M context, MoE, MTP / DFlash2 speculative decoding, Vision).
+A lean, headless **Linux + NVIDIA CUDA** fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (upstream `v0.2.23` / commit `8db8753d5`, engine `0.1.70`, plus cherry-picked Flash-Next / Volta / CUDA / `serve` / `vision` fixes and optimizations from `v0.2.24`–`v0.2.30`), tailored for **NVIDIA Volta (`sm_70`, Tesla V100)** and **parallel multi-replica serving** of `Qwen3.8-Flash-Next` (1M context, MoE, MTP / DFlash2 speculative decoding, Vision).
 
 Everything not required for a Linux/CUDA server deployment — Desktop GUI (`app/`), Intel SYCL, Apple Metal, AMD HIP, Windows packaging, `Inkling-2-Mini`, `Hy4-Flash`, `strata-split`, and `strata-llama` — has been stripped out so the tree stays compact, fast to build, and easy to maintain.
 
@@ -134,4 +134,4 @@ ctest --test-dir build-engine --output-on-failure -R "volta_tc_parity|mtp_volta_
 
 ## Upstream Attribution & License
 
-This project is derived from [Niko1221/Strata](https://github.com/Niko1221/Strata) (upstream `v0.2.23`, commit `8db8753d5`) and is distributed under the **MIT License** (see [`LICENSE`](LICENSE) and [`notices/`](notices/)).
+This project is derived from [Niko1221/Strata](https://github.com/Niko1221/Strata) (upstream `v0.2.23` `8db8753d5` + selective backports through `v0.2.30` `68d642db`) and is distributed under the **MIT License** (see [`LICENSE`](LICENSE) and [`notices/`](notices/)).

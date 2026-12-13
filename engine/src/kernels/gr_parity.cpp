@@ -471,6 +471,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         fused_gr_quantize_q8_0(d_up, d_qu, D * LR / 32, stream);
         fused_gr_quantize_q8_0(d_inject, d_qi, HC * D / 32, stream);
         int q8_bad = 0;
+        std::vector<float> inj_bf16_rows;   // qinj 0 (w_inject, BF16 rows): the reference for the q8_inject rows
+        double inj_worst = 0.0;
         fused_gr_set_q8_v70(0);
         for (int tt = 1; tt <= T && !q8_bad; ++tt) {
             for (int qinj = 0; qinj < 2 && !q8_bad; ++qinj) {
@@ -510,8 +512,27 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                         ++q8_bad;
                     }
                 }
+                // q8_inject with w_inject == nullptr must still write the inject rows: the 0x5a poison is a finite
+                // float, so only a comparison with the BF16 rows' result shows rows that were skipped
+                if (qinj == 0) {
+                    inj_bf16_rows = snaps[0].inject;
+                } else {
+                    double se = 0.0, sr = 0.0;
+                    for (int i = 0; i < tt * HC; ++i) {
+                        const double d = (double) snaps[0].inject[i] - (double) inj_bf16_rows[i];
+                        se += d * d;
+                        sr += (double) inj_bf16_rows[i] * (double) inj_bf16_rows[i];
+                    }
+                    const double rel = sr > 0.0 ? std::sqrt(se / sr) : std::sqrt(se);
+                    inj_worst = std::isfinite(rel) ? std::max(inj_worst, rel) : rel;
+                    if (!(se <= 4e-4 * sr)) {   // relative RMS above 2e-2 (Q8_0 rounding of the inject rows stays far below)
+                        std::printf("  Q8_0 q8_inject: T=%d inject rows off the BF16 rows' result (rel rms %.3e)\n", tt, rel);
+                        ++q8_bad;
+                    }
+                }
             }
         }
+        std::printf("  fused GR Q8_0 q8_inject rows vs the BF16 rows' result: worst rel rms %.3e (limit 2e-2)\n", inj_worst);
         fused_gr_set_q8_parallel(-1, -1);
         fused_gr_set_q8_v70(-1);
         std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject, plain / tsum / tsum+prefetch), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");

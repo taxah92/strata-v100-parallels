@@ -128,6 +128,7 @@
 #include "strata/core/native_dense.hpp"
 #include "strata/program/adapt_decay.hpp"
 #include "strata/program/batch_read.hpp"
+#include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/split_rules.hpp"
@@ -152,6 +153,7 @@
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
+#include "strata/spec/pack_bpe_codec.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/bdone_drafts.hpp"
 #include "strata/program/batch_groups.hpp"
@@ -1193,6 +1195,10 @@ struct Options {
     /// the batched path)
     int64_t short_read = 64;
     bool short_read_set = false;       // --short-read given: the class default (Prefill::short_read_default) does not apply
+    /// --prefill-yield-tokens N (--serve --batch, opt-in): a prompt read beside decoding slots goes in N-token pieces
+    /// with one decode step for every slot between two (prefill_yield.hpp).  -1 = not given (STRATA_PREFILL_YIELD_TOKENS
+    /// decides; unset = off), 0 = off.
+    int64_t prefill_yield_tokens = -1;
     bool prefill_head_alias = false;   // lend the native output head's VRAM to prompt buffers between request phases
     /// --pipeline-windows N (--serve, a layer split on exactly two GPUs; opt-in): 1 = a prompt's short reads through
     /// the verify windows run with the stages overlapped (stage 0 reads window K+1 while stage 1 reads window K);
@@ -1417,6 +1423,9 @@ void usage() {
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, or 24 on Windows Strix Halo with a\n"
                  "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
+                 "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
+                 "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
+                 "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
                  "  --prefill-head-alias --serve: unload the native output head while each fresh prompt is read,\n"
                  "                       then release prompt buffers and reload it before decode\n"
                  "  --suffix-draft N     prompt lookup: draft from an earlier repeat of the last N+ tokens of context\n"
@@ -1478,6 +1487,10 @@ void usage() {
                  "  --window-hashes PATH per verify window, a line with its index, position, size, a 64-bit hash of\n"
                  "                       its final residual rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
+                 "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+                 "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+                 "                       when you give none) and the prompt does not use CPU experts\n"
+                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -3745,6 +3758,13 @@ namespace {
 std::atomic<bool> g_prompt_stop_req{false};
 }
 
+// --deterministic / STRATA_DETERMINISTIC=1 (opt-in, off by default; ioq-sweep 2026-12-01): which experts of a token run on the CPU and which on the GPU depends on timing
+// (the adaptive tier's copies landing, the prefill's CPU share), and the CPU and GPU kernels do not give the same last bits, so two runs of the same prompt can diverge.
+// This mode computes every missed expert on the GPU (--pcie-frac 1 when none is given), keeps the prefill's CPU share off (STRATA_PREFILL_CPU_SHARE=0 when it is not set) and fixes the
+// draft policy's window sizes (STRATA_SPEC_FIXED=1 when it is not set; a window's size is a batch shape, and the live round times would pick it): 6 of 6 runs gave the same tokens, and two runs
+// with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
+static bool g_deterministic = false;
+
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
@@ -3881,6 +3901,40 @@ int main(int argc, char** argv) {
         setenv(envname, argv[i + 1], 1);
 #endif
         break;
+    }
+    {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
+        bool det = false;
+        for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--deterministic") det = true;
+        if (const char* dv = std::getenv("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
+        if (det) {
+            g_deterministic = true;
+            const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
+            std::string share_note;
+            if (sh == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_PREFILL_CPU_SHARE", "0");
+#else
+                setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);
+#endif
+                share_note = "the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0)";
+            } else {
+                share_note = std::string("STRATA_PREFILL_CPU_SHARE=") + sh + " is kept, so the prompt may not repeat exactly";
+            }
+            // the draft policy picks each verify window's size from live round times, and a different window is a different batch for the verifier, so two runs
+            // can print different tokens: STRATA_SPEC_FIXED=1 is its fixed cost table (draft_policy.hpp), the same words it uses for --draft-costs
+            if (std::getenv("STRATA_SPEC_FIXED") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_SPEC_FIXED", "1");
+#else
+                setenv("STRATA_SPEC_FIXED", "1", 0);
+#endif
+                share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
+            }
+            std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
+                                 "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
+                                 "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
+                                 "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
+        }
     }
 #if defined(STRATA_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
@@ -4149,6 +4203,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
+        else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
         else if (a == "--adapt-min-gain") o.adapt_min_gain = (float) std::atof(next("--adapt-min-gain"));
@@ -4245,6 +4300,7 @@ int main(int argc, char** argv) {
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") { o.short_read = std::max(0LL, std::atoll(next("--short-read"))); o.short_read_set = true; }
+        else if (a == "--prefill-yield-tokens") o.prefill_yield_tokens = std::max(0LL, std::atoll(next("--prefill-yield-tokens")));
         else if (a == "--prefill-head-alias") o.prefill_head_alias = true;
         else if (a == "--pipeline-windows") o.pipeline_windows = std::max(0, std::min(2, std::atoi(next("--pipeline-windows"))));
         else if (a == "--no-trim-stage-weights") { o.trim_stage_weights = false; o.trim_stage_flag = 0; }
@@ -4938,6 +4994,10 @@ int main(int argc, char** argv) {
     // prompt path (each stage's prompt path has its own buffers).
     // --pcie-frac given: that one share is every stage's (the stages' own link probes are skipped), so a split over
     // a fast and a slow link cannot set the two apart from the command line (#485)
+    if (g_deterministic) {   // --deterministic: every missed expert on the GPU, exactly as an explicit --pcie-frac 1 (so before pcie_given; a --pcie-frac you gave wins and is said)
+        if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
+        else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
+    }
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -8714,26 +8774,48 @@ int main(int argc, char** argv) {
         return 1;
     }
     bool prefill_head_alias_bound = false;
+    bool prefill_head_alias_df2_bound = false;
     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
     if (o.prefill_head_alias) {
+        const bool df2_alias_ok =
+#if defined(STRATA_HAVE_DFLASH2)
+            use_df2 && !strata::core::Dflash2Drafter::head_native() &&
+            !df2_vocab_path().empty() && std::filesystem::exists(df2_vocab_path());
+#else
+            false;
+#endif
         const char* why = !o.serve ? "it needs --serve"
                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
                         : o.batch > 0 ? "it does not support --batch"
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
                         : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
-                        : o.mtp.empty() ? "it needs --mtp"
+                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with an existing --mtp-draft-vocab (not STRATA_DF2_HEAD=native)"
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
             return 2;
         }
-        if (!mtp.bind(wt, &native_head, nullptr, err)) {
+        if (!o.mtp.empty() && !mtp.bind(wt, &native_head, nullptr, err)) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_alias_ok) {
+            df2_offer_head();
+            if (!df2.bind(wt, &native_head, df2_vocab_path(), err, -1)) {
+                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.n_draft_vocab() <= 0 || df2.n_draft_vocab() >= g.n_vocab) {
+                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): requires an owned pruned draft head\n");
+                return 1;
+            }
+            prefill_head_alias_df2_bound = true;
+        }
+#endif
         native_head.unload();
         prefill_head_alias_bound = true;
         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
@@ -11013,6 +11095,14 @@ int main(int argc, char** argv) {
     // empty vector.  Teacher forcing below is what makes the distinction unnecessary to special-case: for every
     // position before the last prompt one, the next input is the PROMPT's next token, and after that it is the
     // sampled one.
+    strata::spec::PackBpeCodec cli_bpe_codec;
+    if (!o.serve && o.spec >= 2 && (o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
+        const char* se = std::getenv("STRATA_SUFFIX_SHADOW");
+        if (!(se != nullptr && se[0] == '0')) {
+            std::string bpe_err;
+            if (cli_bpe_codec.load(o.pack, bpe_err)) (void) cli_bpe_codec.preload_merges();
+        }
+    }
     std::vector<int64_t> produced;
     double total_ms = 0;
     double prefill_ms = 0;   // positions 0 .. n_prompt-2: prompt tokens that only condition
@@ -13808,7 +13898,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
-        if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_HAVE_DFLASH2)
         // DFlash2 prompt taps on a layer split.  Every stage's prompt path taps the requested layers it runs into its own staging and hands them to its
@@ -13892,13 +13982,13 @@ int main(int argc, char** argv) {
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
-            df2_offer_head();
+            if (!prefill_head_alias_df2_bound) df2_offer_head();
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
-            else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
+            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -16872,6 +16962,14 @@ int main(int argc, char** argv) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
+                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
+                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
+                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
+                // here: in --batch it can be queued while another slot's admission is being stopped
+                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                    st->stop_req.store(false);
+                    g_prompt_stop_req.store(false);
+                }
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
@@ -17258,10 +17356,29 @@ int main(int argc, char** argv) {
         const int S_mtp_narrow = o.draft_auto ? std::min(S_mtp_wide, std::max(2, o.draft_mtp_spec)) : S_mtp_wide;
         int S_mtp = S_mtp_wide;   // this request's (set when it starts)
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
+        int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+        static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
+            static const bool shadow_on = [] {
+                const char* e = std::getenv("STRATA_SUFFIX_SHADOW");
+                return !(e != nullptr && e[0] == '0');
+            }();
+            if (!shadow_on || pack_dir.empty()) return {};
+            static strata::spec::PackBpeCodec codec;
+            static std::once_flag once;
+            std::call_once(once, [&] {
+                std::string bpe_err;
+                if (codec.load(pack_dir, bpe_err)) (void) codec.preload_merges();
+            });
+            return codec.ready() ? codec.shadow_codec() : strata::spec::ShadowCodec{};
+        };
+        const strata::spec::ShadowCodec shadow_codec =
+            (o.suffix_draft > 0 || o.lookup_chain > 0) ? get_shadow_codec(o.pack) : strata::spec::ShadowCodec{};
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0
+        if (shadow_codec.encode != nullptr) sfx.set_shadow_codec(shadow_codec);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         strata::spec::DraftPolicy policy_idle(S);   // --draft auto: the other drafter's learned costs; swapped in with it when a request uses the other drafter
         bool policy_is_df2 = use_df2;   // which drafter's costs `policy` holds (the engine's first drafter; swapped with policy_idle when a request uses the other one)
@@ -17662,6 +17779,7 @@ int main(int argc, char** argv) {
         const double df2_conf = [&] { const char* e = std::getenv("STRATA_BATCH_DF2_CONF"); return e != nullptr && e[0] != '\0' ? std::atof(e) : (o.draft_conf > 0.0 ? o.draft_conf : 0.35); }();
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
+        int batch_df2_win_cap = (int) strata::kernels::kVerifyMaxT;   // lowered at runtime if a wide batch DFlash2 graph capture runs out of VRAM
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -18037,6 +18155,7 @@ int main(int argc, char** argv) {
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
+        retry_batch_df2:
             int S = 0;
             int rows[strata::kernels::kVerifyMaxT] = {};
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
@@ -18047,9 +18166,10 @@ int main(int argc, char** argv) {
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; STRATA_BATCH_DF2 with STRATA_BATCH_WIDE_DRAFT=1
             // and plain batch windows hold up to kVerifyMaxT)
-            const int win_cap = (batch_mtp && !(batch_df2 && batch_wide_draft))
-                                    ? (int) strata::kernels::kVerifyNarrowT
-                                    : (int) strata::kernels::kVerifyMaxT;
+            const int win_cap = batch_df2
+                                    ? std::min(batch_df2_win_cap,
+                                               batch_wide_draft ? (int) strata::kernels::kVerifyMaxT : (int) strata::kernels::kVerifyNarrowT)
+                                    : batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
@@ -18102,6 +18222,7 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
+            const size_t saved_next_slot = next_slot;
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
@@ -18168,6 +18289,15 @@ int main(int argc, char** argv) {
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
+                if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
+                    batch_df2_win_cap = S - 1;
+                    std::fprintf(stderr, "strata batch: not enough VRAM left for an %d-row verify window: batch windows are %d rows at most from here\n",
+                                 S, batch_df2_win_cap);
+                    err.clear();
+                    next_slot = saved_next_slot;
+                    strata::core::progress().busy.store(was_busy);
+                    goto retry_batch_df2;
+                }
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
@@ -18625,8 +18755,11 @@ int main(int argc, char** argv) {
         std::vector<strata::spec::SuffixDrafter> slot_sfx;
         if (plk) {
             slot_sfx.reserve(bs.size());
-            for (size_t b = 0; b < bs.size(); ++b)
+            for (size_t b = 0; b < bs.size(); ++b) {
                 slot_sfx.emplace_back(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+                slot_sfx.back().configure_from_env();
+                if (shadow_codec.encode != nullptr) slot_sfx.back().set_shadow_codec(shadow_codec);
+            }
             std::fprintf(stderr, "strata generate: STRATA_PIPED_LOOKUP: a slot's window in the pipelined groups takes up to %d "
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
@@ -19021,6 +19154,12 @@ int main(int argc, char** argv) {
         };
         // STRATA_P4_TIMING=1 / STRATA_P4_TRACE=PATH: where a pipelined window's time goes (pipe_probe.hpp; off: a branch)
         strata::program::PipeProbe p4(n_pipe, pg.size());
+        // Deferred MTP verdicts use verifier-owned logits and queue commits, so only reorder
+        // the one-row-per-slot, immediately committed path. Keep default scheduling unchanged.
+        const char* launch_first_env = std::getenv("STRATA_PIPED_LAUNCH_FIRST");
+        const bool launch_first = launch_first_env && std::strcmp(launch_first_env, "1") == 0 && !pmtp;
+        if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp)
+            std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
@@ -19045,28 +19184,20 @@ int main(int argc, char** argv) {
                 bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
                 if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
             }
-            for (int k = 0; k < n_pipe; ++k) {
-                const int gi = stage_group[(size_t) k];
-                if (gi < 0) continue;
-                strata::core::Verifier& vk = stage_verifier(k);
-                const auto p4_p0 = p4.now();
-                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                p4.polled(p4_p0);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
-                if (r == 0) continue;
-                p4.done(k, gi);
-                if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
-                stage_group[(size_t) k] = -1;
+            int done_g = -1;
+            std::array<int32_t, strata::kernels::kVerifyMaxT> done_out{};
+            std::array<bool, strata::kernels::kVerifyMaxT> done_nonfinite{};
+            auto finish_group = [&](int gi, bool deferred) -> bool {
                 PGroup& G = pg[(size_t) gi];
-                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
                 // the last stage: the group's picks
-                const int32_t* outb = vk.batch_out();
+                const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 for (int t = 0; t < G.S && !pmtp; ++t) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
                     if (!sl.active) continue;
-                    if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
+                    if (deferred ? done_nonfinite[(size_t) t] : vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
                         std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
@@ -19113,9 +19244,38 @@ int main(int argc, char** argv) {
                 G.inflight = false;
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                 pc.window(G.S, G.active);
+                return true;
+            };
+            for (int k = 0; k < n_pipe; ++k) {
+                const int gi = stage_group[(size_t) k];
+                if (gi < 0) continue;
+                strata::core::Verifier& vk = stage_verifier(k);
+                const auto p4_p0 = p4.now();
+                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
+                p4.polled(p4_p0);
+                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r == 0) continue;
+                p4.done(k, gi);
+                if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
+                stage_group[(size_t) k] = -1;
+                PGroup& G = pg[(size_t) gi];
+                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
+                    // batch_launch reuses the last verifier's result buffers and row metadata.
+                    // Snapshot its completed verdict before launching a different group.
+                    done_g = gi;
+                    for (int t = 0; t < G.S; ++t) {
+                        done_out[(size_t) t] = vk.batch_out()[t];
+                        done_nonfinite[(size_t) t] = vk.nonfinite_in(t);
+                    }
+                    G.stage = -1;  // still inflight, but not waiting to relaunch
+                } else if (!finish_group(gi, false)) return false;
             }
             // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
             for (int k = n_pipe - 1; k >= 0; --k) {
+                // All later stages have had a chance to launch; finish before stage 0
+                // tests adaptive rounds, checkpoints, or starts the completed group.
+                if (k == 0 && done_g >= 0 && !finish_group(done_g, true)) return false;
                 if (stage_group[(size_t) k] >= 0) continue;
                 int pick = -1;
                 if (k > 0) {
@@ -19594,8 +19754,20 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
+            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
+            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
+            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                bool gen_waits = false;
+                for (const std::string& q : in_lines)
+                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                    stop_req.store(false);
+                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+                }
+            }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -20047,8 +20219,8 @@ int main(int argc, char** argv) {
                 }
                 if (!req_df2 && !req_min_p_set && o.draft_mtp_min_p >= 0.0) req_spec_min_p = o.draft_mtp_min_p;
                 if (req_df2 != policy_is_df2) { std::swap(policy, policy_idle); policy_is_df2 = req_df2; }
-                S_mtp = req_df2 ? S_mtp_wide : S_mtp_narrow;
-                S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
+                S_mtp = req_df2 ? std::min(S_mtp_wide, df2_serve_win_cap) : S_mtp_narrow;
+                S_look = req_df2 ? std::min(S, df2_serve_win_cap) : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
             if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
@@ -20553,6 +20725,7 @@ int main(int argc, char** argv) {
                         for (size_t i = have; i < (size_t) n; ++i) rest.push_back((int32_t) ids[i]);
                         if (!on) sx.reset();
                         sx.append(rest.data(), rest.size());
+                        sx.set_prompt_len((size_t) n);
                     }
                     const double set_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
                     std::fprintf(stderr, "strata batch: slot %d reads its conversation's next turn in its own windows: %lld "
@@ -21340,11 +21513,21 @@ int main(int argc, char** argv) {
             if (borrow) {
                 const auto t0 = Clock::now();
                 const strata::core::SavedConversation* donor = parent_mode ? &*incoming : conversations.find(parked.serial);
+                // #7648: the donor can be dropped between the check above and this line - the outgoing conversation's
+                // park drops the copies this request supersedes (drop_superseded), and only one of that park's paths
+                // guards this one (borrow && !keep_branch && park_worth).  That first check already treats a donor that
+                // is not there as a miss ("cannot borrow from a parked conversation (gone)"); this second decision
+                // point now agrees with it - it used to ask the restore of a nullptr donor, which ended the engine.
+                if (donor == nullptr) {
+                    std::fprintf(stderr, "strata serve: conversation cache: cannot borrow from a parked conversation "
+                                         "(gone); prefilling plainly\n");
+                    borrow = false;
+                    err.clear();
+                } else {
                 std::vector<strata::core::SessionWarmupSwap> wswaps;
                 Clock::time_point wt0;
-                if (donor != nullptr) session_warmup_begin(donor->expert_hist, wswaps, wt0);
-                if (donor == nullptr ||
-                    strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
+                session_warmup_begin(donor->expert_hist, wswaps, wt0);
+                if (strata::core::conversation_snapshot_restore_prefix(*donor, parked.tokens, ss, g,
                                                                        use_mtp ? &mtp.kv_state() : nullptr, err,
                                                                        pool_pfor) !=
                         strata::core::ConversationRestore::restored) {
@@ -21379,6 +21562,7 @@ int main(int argc, char** argv) {
                                  "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                                  (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                                  conversations.size(), conversations.bytes(), conversations.borrowed());
+                }
                 }
             }
             if (incoming) {
@@ -22705,6 +22889,113 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 }
+                // Opt-in: STRATA_PREFILL_YIELD_TOKENS=N / --prefill-yield-tokens N (unset / 0: this block is skipped and
+                // nothing below changes).  Beside decoding writer slots the read goes in sub-pieces of N tokens on the
+                // read's chunk grid (prefill_yield.hpp: the plan's chunk, else the buffers'), and between two sub-pieces
+                // every writer runs exactly ONE decode step - off the pipeline one batch window (batch_step); on the
+                // pipelined groups one window per active group (pump), then the pipeline is drained before the next
+                // sub-piece.  Token-budgeted: no timer.  A BYIELD is taken at a sub-piece end on the grid.  With no
+                // writer decoding (from the start, or once the last one finished) the rest of the read goes on below,
+                // as before.  STRATA_PREFILL_YIELD_TOKENS_EXACT=1: whole grid chunks only (the reader reads the same
+                // chunks as off; the writers' rows never depend on the read) and off where the read lends expert slots.
+                // STRATA_PIPED_CONCURRENT (above) and STRATA_BATCH_CONCURRENT_READ win when they are on.
+                static const int64_t py_tokens = strata::program::prefill_yield::tokens_setting(
+                    o.prefill_yield_tokens, std::getenv("STRATA_PREFILL_YIELD_TOKENS"), std::getenv("STRATA_Q4_ARCH"));
+                if (py_tokens > 0) {
+                    namespace pyr = strata::program::prefill_yield;
+                    static const bool py_exact = pyr::exact_setting(std::getenv("STRATA_PREFILL_YIELD_TOKENS_EXACT"));
+                    pyr::ReadState py_rs;
+                    py_rs.tokens = py_tokens;
+                    py_rs.exact = py_exact;
+                    py_rs.writers = batch_on();
+                    py_rs.text_only = req_imgs.empty();
+                    py_rs.other_concurrent = conc1;
+                    py_rs.lends_experts = !o.no_prefill_borrow;
+                    py_rs.grid = planned ? plan.chunk : C;
+                    const int64_t py_piece = pyr::sub_piece(py_rs);
+                    if (py_piece > 0) {
+                        const int64_t py_a = a0;
+                        const auto py_t0 = Clock::now();
+                        const int64_t py_rows0 = pipe_rows;
+                        int64_t py_pieces = 0, py_rounds = 0, py_stuck = 0;
+                        double py_dec_ms = 0.0;
+                        int64_t q = a0;
+                        while (q < b0) {
+                            const int64_t r = pyr::piece_end(q, b0, py_piece);
+                            if (!run(q, r)) return false;
+                            ++py_pieces;
+                            q = r;
+                            if (q >= b0) break;
+                            int ys = -1;
+                            const bool grid_pt = pyr::on_grid(py_a, q, py_rs.grid);
+                            {   // a BSTOP that came meanwhile ends its slot at its next window; a BYIELD (on the grid) is
+                                // for this read
+                                std::lock_guard<std::mutex> lk(in_mu);
+                                for (auto it = in_lines.begin(); it != in_lines.end();) {
+                                    if (it->rfind("BSTOP ", 0) == 0) {
+                                        const int b = std::atoi(it->c_str() + 6);
+                                        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+                                        it = in_lines.erase(it);
+                                    } else if (grid_pt && ys < 0 && it->rfind("BYIELD ", 0) == 0) {
+                                        ys = std::atoi(it->c_str() + 7);
+                                        it = in_lines.erase(it);
+                                    } else {
+                                        ++it;
+                                    }
+                                }
+                            }
+                            if (ys >= 0 && give_way(ys, q, e)) return false;
+                            if (!batch_on()) break;   // the last writer finished: the rest goes on below, as before
+                            const auto td = Clock::now();
+                            in_prompt_read = true;
+                            if (piped) {   // one window per active group, then nothing in flight before the next piece
+                                pyr::PipedRound round(pg.size());
+                                round.start([&](int gi) { return group_active(gi); });
+                                for (bool over = !round.owes_any(); !over;) {
+                                    if (!pump(true)) {
+                                        in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                        return false;
+                                    }
+                                    over = round.after_pump([&](int gi) { return pg[(size_t) gi].inflight; },
+                                                            [&](int gi) { return group_active(gi); }, pipe_inflight());
+                                }
+                                if (!pipe_drain()) {
+                                    in_prompt_read = false; batch_fatal = true; e = "a pipelined batch window failed";
+                                    return false;
+                                }
+                                if (round.stuck) ++py_stuck;
+                            } else if (!batch_step()) {
+                                in_prompt_read = false; batch_fatal = true; e = "a batch window failed";
+                                return false;
+                            }
+                            in_prompt_read = false;
+                            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - td).count();
+                            ++il_parts;
+                            il_ms += ms;
+                            ++py_rounds;
+                            py_dec_ms += ms;
+                            if (trace) {
+                                std::fprintf(stderr, "strata trace: prefill yield: read to %lld, then one decode step "
+                                                     "(%.1f ms)\n", (long long) q, ms);
+                                std::fflush(stderr);
+                            }
+                        }
+                        if (py_rounds > 0 || py_stuck > 0)   // (a read of one piece had no step to report)
+                            std::fprintf(stderr, "strata batch: prefill yield (%lld-token pieces%s): read %lld tokens in %lld "
+                                                 "pieces in %.0f ms; %lld decode steps between them (%.0f ms%s%s)\n",
+                                         (long long) py_piece, py_exact ? ", exact" : "", (long long) (q - py_a),
+                                         (long long) py_pieces,
+                                         std::chrono::duration<double, std::milli>(Clock::now() - py_t0).count(),
+                                         (long long) py_rounds, py_dec_ms,
+                                         piped ? (", " + std::to_string((long long) (pipe_rows - py_rows0)) + " rows").c_str()
+                                               : "",
+                                         py_stuck > 0 ? (", " + std::to_string((long long) py_stuck) +
+                                                         " rounds where a group could not start").c_str()
+                                                      : "");
+                        if (q >= b0) return true;
+                        a0 = q;   // no writer decodes any more: the rest of the read goes on below, as before
+                    }
+                }
                 // Opt-in (#1906): on the pipelined slot groups a read goes in pieces of STRATA_PIPED_READ_PIECE tokens
                 // (whole chunks).  A piece's end has the pipeline drained, so a waiting shorter request can take
                 // over there (BYIELD); with slots decoding, the groups then decode through the pipeline (pump) for
@@ -23095,6 +23386,7 @@ int main(int argc, char** argv) {
             if (sfx_on) {
                 sfx.reset();
                 for (int64_t t : ids) sfx.append((int32_t) t);
+                sfx.set_prompt_len(ids.size());
             }
             if (o.lookup_chain > 0) {
                 extra_sources_reset();
@@ -23884,7 +24176,7 @@ int main(int argc, char** argv) {
                         const double now = ms_now();
                         const int c = A.spec ? 1 : 0;
                         // (a lookup's continuation is a lookup window too: its drafts are the suffix drafter's)
-                        if (A.sfx || A.lk) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; }
+                        if (A.sfx || A.lk) { ++sfx_windows; sfx_drafts += A.T - 1; sfx_ok += a; if (o.suffix_draft > 0) sfx.observe(A.T - 1, a); }
                         if (A.seq > 0 && !last) policy.observe(A.sfx || A.lk, A.T, a, A.sfx_match, now - last_verdict);
                         cls_ms[c] += now - last_verdict;
                         cls_tok[c] += a + 1;
@@ -24061,15 +24353,16 @@ int main(int argc, char** argv) {
 #else
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(4);
 #endif
+            const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
             bool df2_deferred = false;
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
             // a long suffix match: the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp skip_draft_for_lookup)
             auto defer_df2 = [&](int a_) -> bool {
-                if (o.suffix_draft <= 0 || df2_skip_min <= 0 || !req_df2) return false;
+                if (o.suffix_draft <= 0 || (df2_skip_min <= 0 && shadow_skip_min == 0) || !req_df2) return false;
                 const int ks = sfx.propose(S_look - 1, sbuf.data());
-                if (!strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) return false;
+                if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
@@ -24236,7 +24529,7 @@ int main(int argc, char** argv) {
                     const int sx = policy.explore_window(T, std::min<int>(S_mtp, (int) drafts.size() + 1));
                     if (sx > 0 && p + sx <= o.max_context) { T = sx; win_forced = true; }
                 }
-                const int T_mtp = T;
+                int T_mtp = T;
                 T += chain_n;
                 const bool timed_round = !first_window;
                 const Clock::time_point round0 = Clock::now();
@@ -24455,10 +24748,33 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 const int64_t eco_h0 = drive.d.cache_hits, eco_m0 = drive.d.multi_entries;
                 const double eco_cpu0 = drive.d.ms_run;
-                const bool ver_ok = use_tree_win
+                bool run_ok = use_tree_win
                     ? ver.run_tree(T, window.data(), bplan.parent, p, decode_pool_fn, win_pool_user, outv.data(), err)
                     : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
-                if (!ver_ok || drive.d.failed) {
+                while (!run_ok && !drive.d.failed && req_df2 && !use_tree_win && T > 1 && !first_window && !merged && !gated_proposal &&
+                       err.find("out of memory") != std::string::npos) {
+                    --T;
+                    T_mtp = std::min(T_mtp, T);
+                    chain_n = std::max(0, T - T_mtp);
+                    df2_serve_win_cap = T;
+                    S_mtp = std::min(S_mtp, T);
+                    S_look = std::min(S_look, T);
+                    policy.disable(T + 1);
+                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
+                    err.clear();
+                    drive.d.layers = 0;
+                    drive.d.experts = 0;
+                    drive.d.failed = false;
+                    if (hist_n > 0) {
+                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
+                                                      hist_n, hist_stage.data());
+                        const strata::core::OnDevice on_h(hist_dev);
+                        cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice);
+                    }
+                    run_ok = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                }
+                if (!run_ok || drive.d.failed) {
                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                     return 1;
@@ -24624,6 +24940,7 @@ int main(int argc, char** argv) {
                 if (!merged) {   // (a merged window's rows are prompt tokens, not drafts)
                     draft_offered += T - 1;
                     draft_accepted += a;
+                    if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
                 }
                 const bool initial_round = first_window;   // a single-row window: no proposal to learn from
                 first_window = false;
@@ -25216,6 +25533,7 @@ int main(int argc, char** argv) {
                         } else {
                             sx.reset();
                             sx.append(sl.ids.data(), sl.ids.size());
+                            sx.set_prompt_len(sl.ids.size());
                             sx.append(sl.x);
                         }
                         sl.lk_at = -1;
@@ -26432,6 +26750,8 @@ int main(int argc, char** argv) {
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+        sfx.configure_from_env();   // STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0
+        if (cli_bpe_codec.ready()) sfx.set_shadow_codec(cli_bpe_codec.shadow_codec());
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         auto source_policy = policy;   // this generation's: committed outcomes only (observe_committed)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -26469,6 +26789,7 @@ int main(int argc, char** argv) {
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
         if (sfx_on) {
             for (int64_t t : o.tokens) sfx.append((int32_t) t);
+            sfx.set_prompt_len(o.tokens.size());
             for (int64_t t : produced) sfx.append((int32_t) t);
         }
         if (o.lookup_chain > 0) {
@@ -26507,6 +26828,7 @@ int main(int argc, char** argv) {
 #else
         const int df2_skip_min = strata::spec::df2_lookup_skip_min(4);
 #endif
+        const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
         bool df2_deferred = false;
         int dfr_n = 0;
         int64_t dfr_pos = 0;
@@ -26515,9 +26837,9 @@ int main(int argc, char** argv) {
         auto draft_next = [&](int T_, int a_) -> bool {
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
-                if (o.suffix_draft > 0 && !first_window) {   // a long suffix match: no draft now (spec/window_rule.hpp skip_draft_for_lookup); the next round decides
+                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix match: no draft now (spec/window_rule.hpp skip_draft_for_lookup); the next round decides
                     const int ks = sfx.propose(o.spec - 1, sbuf.data());
-                    if (strata::spec::skip_draft_for_lookup(true, df2_skip_min, ks, sfx.last_match())) {
+                    if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx.last_match(), sfx.last_source())) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                         return true;
                     }
@@ -26767,7 +27089,7 @@ int main(int argc, char** argv) {
             drafts_total += T - 1;
             drafts_ok += a;
             ++accepted_hist[(size_t) a];
-            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
+            if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; if (sfx_on) sfx.observe(T - 1, a); }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
